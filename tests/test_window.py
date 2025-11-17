@@ -22,7 +22,6 @@ def test_area_and_contains_simple_mask():
     inside = W.contains(pts)
     assert inside.tolist() == [True, True, False, False, False]
 
-
 def test_sample_uniform_is_inside_and_spread():
     rng = np.random.default_rng(123)
     mask = np.zeros((20, 30), bool)
@@ -35,7 +34,6 @@ def test_sample_uniform_is_inside_and_spread():
     # bounding box sanity: x in [5,25) * 0.5 etc
     assert pts[:, 0].min() >= 5 * 0.5 and pts[:, 0].max() < 25 * 0.5 + 0.5
     assert pts[:, 1].min() >= 4 * 0.5 and pts[:, 1].max() < 18 * 0.5 + 0.5
-
 
 def test_erode_removes_boundary_layers_and_handles_empty():
     mask = np.ones((10, 10), bool)   # solid block
@@ -51,7 +49,6 @@ def test_erode_removes_boundary_layers_and_handles_empty():
     assert Wbig.mask.sum() == 0
     assert Wbig.area() == 0.0
 
-
 def test_distance_to_boundary_matches_expected_centre_distance():
     # Window with a True rectangle inside zeros, so distance is well-defined
     mask = np.zeros((21, 21), bool)
@@ -65,7 +62,6 @@ def test_distance_to_boundary_matches_expected_centre_distance():
     # Edge-adjacent pixel distance is 1
     assert dt[5, 10] == pytest.approx(0.0)   # boundary pixels are distance 0
     assert dt[6, 10] == pytest.approx(1.0)
-
 
 def test_overlap_fraction_zero_pad_shift_no_wrap():
     mask = np.zeros((6, 6), bool)
@@ -149,8 +145,6 @@ def test_erode_noninteger_composition_close():
     # Perimeter proxy ~ 4 * sqrt(area) for roughly convex shapes
     perim_proxy = int(4 * np.sqrt(B.sum()))
     assert symdiff <= perim_proxy
-
-
 
 def test_distance_to_boundary_with_anisotropic_spacing():
     # spacing sx=2, sy=1; nearest boundary vertically should be closer

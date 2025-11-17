@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+
 def _as_rng(rng: Optional[np.random.Generator]) -> np.random.Generator:
     """Return a NumPy Generator; accept None or a seed."""
     return rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
@@ -59,6 +60,10 @@ class Window(ABC):
     @abstractmethod
     def distance_to_boundary(self) -> Image:
         """Image of distance (at pixel centres) to the nearest boundary inside the window."""
+
+    @abstractmethod
+    def rescaled(self, fcator: float) -> "Window":
+        """Return a geometrically scaled copy of the window."""
 
     def overlap_fraction(self, shift: Tuple[float, float]) -> float:
         """
@@ -223,3 +228,129 @@ class MaskWindow(Window):
         inter = np.count_nonzero(self._mask & shifted)
         denom = np.count_nonzero(self._mask)
         return 0.0 if denom == 0 else float(inter) / float(denom)
+
+    def rescaled(self, factor: float) -> "MaskWindow":
+        if factor <= 0:
+            raise ValueError("Rescaling factor must be positive.")
+        ox, oy = self._origin
+        sx, sy = self._spacing
+        return MaskWindow(
+            self._mask.copy(),
+            origin=(ox * factor, oy * factor),
+            spacing=(sx * factor, sy * factor),
+            unit=self._unit,
+        )
+
+class PPP:
+    """
+    Point pattern (planar PPP) with a study window.
+
+    :param xy: Point coordinates in world units (float).
+    :type xy: ndarray, shape (n, 2)
+    :param window: Study region. All points must lie inside.
+    :type window: Window.
+    :param marks: Optional per-point marks. Length must be n if provided.
+    :type marks: ndarray | None
+    :param unit: Informational unit label (e.g. "µm")
+    :type unit: str
+    """
+    def __init__(
+            self,
+            xy: np.ndarray,
+            window: Window,
+            marks: Optional[np.ndarray] = None,
+            unit: str = "1",
+    ) -> None:
+        arr = np.asarray(xy, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError("xy must have shape (n, 2).")
+        if not np.isfinite(arr).all():
+            raise ValueError("xy contains non-finite values.")
+        self._xy = arr
+        self._window = window
+        self._unit = unit
+        if marks is not None:
+            m = np.asarray(marks)
+            if m.shape[0] != arr.shape[0]:
+                raise ValueError("Marks length must match the number of points.")
+            self._marks = m
+        else:
+            self._marks = None
+        inside = window.contains(self._xy)
+        if not bool(np.all(inside)):
+            bad = int((~inside).sum())
+            raise ValueError(f"{bad} points lie outside the window.")
+
+    @property
+    def xy(self) -> np.ndarray:
+        return self._xy
+
+    @property
+    def window(self) -> Window:
+        return self._window
+
+    @property
+    def marks(self) -> Optional[np.ndarray]:
+        return self._marks
+
+    @property
+    def unit(self) -> str:
+        return self._unit
+
+    def __len__(self) -> int:
+        return int(self._xy.shape[0])
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        """Axis-aligned bounding box (xmin, ymin, xmax, ymax)."""
+        x = self._xy[:, 0]; y = self._xy[:, 1]
+        return float(x.min()), float(y.min()), float(x.max()), float(y.max())
+
+    def intensity(self) -> float:
+        """Homogeneous intensity estimate n / |W|."""
+        area = self._window.area()
+        if area <= 0:
+            raise ValueError("Area must be greater than zero.")
+        return float(len(self)) / float(area)
+
+    def thin(self, p: float, rng: Optional[np.random.Generator] = None) -> "PPP":
+        """Independent thinning with retention probability p \in (0.0, 1.0)"""
+        if not (0.0 <= p <= 1.0):
+            raise ValueError("p must be in [0, 1]")
+        if len(self) == 0:
+            return PPP(self._xy.copy(), self.window, self.marks, unit=self.unit)
+        g = _as_rng(rng)
+        keep = g.random(len(self)) < p
+        new_xy = self._xy[keep]
+        new_marks = (self._marks[keep] if self._marks is not None else None)
+        return PPP(new_xy, self._window, new_marks, unit=self.unit)
+
+    def rescale(self, factor: float, to_unit: Optional[str] = None) -> "PPP":
+        """Return a rescaled copy (coordinates and window scaled by a `factor`)."""
+        if factor <= 0:
+            raise ValueError("Factor must be positive.")
+        new_xy = self._xy * factor
+        new_win = self._window.rescaled(factor)
+        return PPP(new_xy, new_win, None if self._marks is None else self._marks.copy(), unit=(to_unit or self._unit))
+
+
+    def nndist(self, k:int = 1) -> np.ndarray:
+        """Nearest-neighbour distances per-point.
+
+        :param k: Number of nearest neighbours to return. k=1 returns n.
+        :type k: int
+        """
+        n = len(self)
+        if n == 0:
+            return np.empty((0,) if k==1 else (0, k), float)
+        if k < 1:
+            raise ValueError("k must be >=1.")
+        if n == 1:
+            return np.array([np.inf]) if k==1 else np.full((1, k), np.inf)
+
+        from scipy.spatial import cKDTree
+        tree = cKDTree(self._xy)
+        d, _ = tree.query(self._xy, k=k+1)
+        if k == 1:
+            return d[:, 1]
+        else:
+            return d[:, 1: k+1]
