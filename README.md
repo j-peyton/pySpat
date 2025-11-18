@@ -1,44 +1,90 @@
 # pySpat
 
-**pySpat** is a Python package for spatial point pattern analysis.
+**pySpat** is a small, native Python library for spatial point pattern analysis. It is also very much a work in progress.
 
-The goal of pySpat is to provide a fully native, extensible spatial statistics library in Python, beginning with the core structures and validations needed for spatial data handling.
+## What’s implemented
 
-## Current Status: Core Framework 
+### Windows (study regions)
+- **`MaskWindow`** – binary raster window on a regular grid  
+  - `area()`, `contains(xy)`, `sample_uniform(n)`, `erode(r)`, `distance_to_boundary()`, `overlap_fraction(shift)`, `rescale(factor)`
+- **`RectangleWindow`** – axis-aligned rectangle \[xmin, xmax) × \[ymin, ymax)  
+  - Analytic `contains`, `area`, `sample_uniform`, `erode`, `overlap_fraction`, `distance_to_boundary` (raster image), `rescale`
+- **`PolyWindow`** – polygon/multipolygon (with holes) via Shapely  
+  - Exact `area`, `contains`, `erode` (buffer), `overlap_fraction` (intersection), `dtb_at_points`, raster `distance_to_boundary`, `sample_uniform` (rejection in bbox), `rescale`
 
-#### Core Classes
-- `Window`: Represents axis-aligned rectangular observation windows.
-  - Validates bounds
-  - Computes area, width, height
-  - Checks whether given points lie inside
+**Notes**
+- `erode(r)` is Minkowski erosion (negative buffer for polygons).
+- `distance_to_boundary()` returns an `Image` with pixel-centre distances inside the window; useful for border corrections.
+- `overlap_fraction(shift)` gives |W ∩ (W+shift)| / |W|.  
+  - Fast FFT path for `MaskWindow` (sub-pixel via bilinear interpolation).  
+  - Exact path for `RectangleWindow` (closed form) and `PolyWindow` (Shapely intersection).
 
-- `PointPattern`: Represents 2D spatial point patterns.
-  - Stores point coordinates and optional marks
-  - Validates points within a window
-  - Provides summary and coordinate access methods
+### Point patterns
+- **`PPP`** – planar point pattern with:
+  - Validation that all points lie inside the window
+  - Optional `marks`
+  - `bbox()`, `intensity()`, `thin(p)`, `rescale(factor)`, `nndist(k)`
+  - Simple unit labelling (`unit` string carried through)
 
-#### Testing
-- Full `pytest` test suite for:
-  - `Window`
-  - `PointPattern`
+### Summary statistics
+- **Ripley’s K**: `Kest(ppp, r, correction="translation"|"border")`
+- **Besag’s L**: `Lest(ppp, r, correction=...)`
+- **Pair correlation**: `pcf(ppp, r_edges, correction=...)` (annular estimator)
+- **Nearest-neighbour distribution**: `Gest(ppp, r, method="border"|"raw")`
+- **Empty-space function**: `Fest(ppp, r, method="border"|"raw", nsamp=..., rng=...)`
+- **J-function**: `Jest(ppp, r, method_G=..., method_F=..., nsamp_F=..., rng=...)`
 
+**Edge correction details**
+- **Translation**: weights are `1 / overlap_fraction(Δ)`.  
+  - `MaskWindow`: fast via FFT precomputation + bilinear interpolation.  
+  - `RectangleWindow` / `PolyWindow`: exact overlap per query (memoised).
+- **Border**: anchors (or sample locations) require distance-to-boundary ≥ r; distances are sampled from the window’s `distance_to_boundary()` image.
 
-## Design Philosophy
-- Minimal dependencies (`numpy`, `scipy`)
-- Transparent, scientific structure
-- Designed with clarity and extensibility in mind
+## Dependencies
 
-## Installation & Usage
-Not always updating on PyPi, so build directly from repo.
+- **Required**: `numpy`, `scipy`
+- **Optional**: `shapely` (>=2.0 recommended)
+
+## Install
+
+Not always up to date on PyPI. Install from source:
+
 ```bash
-# Clone the repository
-$ git clone https://github.com/j-peyton/pySpat
-$ pip install {your_path}/pySpat
+git clone https://github.com/j-peyton/pySpat
+pip install ./pySpat
+# or editable:
+pip install -e ./pySpat
 ```
 
-## Author
-Jack Peyton,
-November 2025
+## Quick start
 
-## License
+```python
+import numpy as np
+from pyspat.core import RectangleWindow, PPP
+from pyspat.stats import Kest, Lest, pcf
+
+# Window: 200 x 200 square
+W = RectangleWindow(0.0, 0.0, 200.0, 200.0)
+
+# CSR sample
+rng = np.random.default_rng(7)
+xy = W.sample_uniform(n=3000, rng=rng)
+X = PPP(xy, W, unit="µm")
+
+# K and L
+r = np.linspace(2.0, 40.0, 25)
+K = Kest(X, r, correction="translation")
+L = Lest(X, r, correction="translation")
+
+# Pair correlation
+edges = np.linspace(2.0, 40.0, 60)
+r_mid, g = pcf(X, edges, correction="translation")
+```
+
+## Licence
+
 MIT
+
+## Author
+
+Jack Peyton, November 2025

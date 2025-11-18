@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyspat"
+version = "0.1.6"
+description = "Spatial point pattern analysis in Python."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Jack Peyton" }]
+keywords = ["spatial statistics", "point-patterns"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering",
+]
+dependencies = [
+  "numpy>=1.22",
+  "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+# Polygon support (PolyWindow, exact intersections, buffer-based erosion)
+poly = ["shapely>=2.0"]
+# Dev/test convenience
+dev = ["pytest>=7", "shapely>=2.0"]
+# Everything optional
+all = ["shapely>=2.0"]
+
+[project.urls]
+Homepage = "https://github.com/j-peyton/pySpat"
+Issues = "https://github.com/j-peyton/pySpat/issues"
+
+[tool.setuptools.packages.find]
+include = ["pyspat*"]
