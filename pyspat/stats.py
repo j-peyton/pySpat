@@ -7,19 +7,38 @@ from scipy.signal import fftconvolve
 
 from .core import PPP, Window, MaskWindow, Image
 
+
 def _ensure_increasing_r(r: np.ndarray) -> np.ndarray:
+    """
+    Validate a 1D array of strictly increasing positive radii.
+
+    :param r: Radii array.
+    :type r: numpy.ndarray
+    :return: Validated radii array.
+    :rtype: numpy.ndarray
+    :raises ValueError: If not 1D, empty, non-finite, non-positive, or not strictly increasing.
+    """
     r = np.asarray(r, float)
     if r.ndim != 1 or r.size == 0:
         raise ValueError("r must be a non-empty 1D array of radii.")
     if not np.all(np.isfinite(r)) or np.any(r <= 0):
-        raise ValueError("r must be both non-negative and finite.")
+        raise ValueError("r must be positive and finite.")
     if np.any(np.diff(r) <= 0):
         raise ValueError("r must be strictly increasing.")
     return r
 
+
 def _pairs_within(xy: np.ndarray, r_max: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Return (i, j, d) for unordered pairs with d < r_max.
+    Enumerate unordered pairs of points with separation < r_max.
+
+    :param xy: Point coordinates, shape (n, 2).
+    :type xy: numpy.ndarray
+    :param r_max: Maximum pair separation.
+    :type r_max: float
+    :return: Tuple (i, j, d) with indices and distances for each qualifying pair.
+    :rtype: Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
+    :raises RuntimeError: If SciPy is not installed.
     """
     from scipy.spatial import cKDTree
     tree = cKDTree(xy)
@@ -38,10 +57,20 @@ def _pairs_within(xy: np.ndarray, r_max: float) -> Tuple[np.ndarray, np.ndarray,
     d = np.sqrt((diff * diff).sum(axis=1))
     return i, j, d
 
+
 class _MaskTransWeights:
-    """Overlap fractions for all integer shifts (via FFT) + bilinear interpolation.
-       Provides fast vectorised queries for many deltas."""
+    """
+    Overlap fractions for all integer pixel shifts via FFT, with bilinear interpolation
+    to arbitrary sub-pixel world shifts. Supports fast vectorised queries.
+    """
+
     def __init__(self, win: MaskWindow) -> None:
+        """
+        Precompute correlation map and normalise by area.
+
+        :param win: MaskWindow instance.
+        :type win: MaskWindow
+        """
         m = win.mask.astype(float)
         corr = fftconvolve(m, m[::-1, ::-1], mode="full")
         denom = float(np.count_nonzero(m))
@@ -53,6 +82,16 @@ class _MaskTransWeights:
         self._sx, self._sy = win.spacing
 
     def _gather(self, ix: np.ndarray, iy: np.ndarray) -> np.ndarray:
+        """
+        Fetch overlap fractions at integer-offset indices.
+
+        :param ix: Integer x-offsets (relative to zero-shift).
+        :type ix: numpy.ndarray
+        :param iy: Integer y-offsets (relative to zero-shift).
+        :type iy: numpy.ndarray
+        :return: Overlap fractions.
+        :rtype: numpy.ndarray
+        """
         ix = ix + self._x0
         iy = iy + self._y0
         ix = np.clip(ix, 0, self._W - 1, out=ix)
@@ -60,7 +99,14 @@ class _MaskTransWeights:
         return self._frac[iy, ix]
 
     def frac_many(self, delta: np.ndarray) -> np.ndarray:
-        """delta: (m,2) shifts in world units -> (m,) overlap fractions"""
+        """
+        Bilinear interpolation of overlap fraction at world shifts.
+
+        :param delta: Array of shifts (m, 2) in world units.
+        :type delta: numpy.ndarray
+        :return: Overlap fractions (m,).
+        :rtype: numpy.ndarray
+        """
         dx = delta[:, 0] / self._sx
         dy = delta[:, 1] / self._sy
         mx = np.floor(dx).astype(np.int64); fx = dx - mx
@@ -75,12 +121,24 @@ class _MaskTransWeights:
         v11 = self._gather(mx + 1, my + 1)
         return w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11
 
-# module-level weak cache; build the FFT map once per MaskWindow
+
+# Cache the FFT-based map per MaskWindow
 _MTW_CACHE: "weakref.WeakKeyDictionary[MaskWindow, _MaskTransWeights]" = weakref.WeakKeyDictionary()
 
+
 class _TranslationCache:
-    """1/overlap_fraction(shift) provider. Fast vectorised path for MaskWindow."""
+    """
+    Provide translation edge-correction weights w = 1 / overlap_fraction(shift).
+
+    Uses an FFT-accelerated path for MaskWindow. Other window types fall back to
+    exact overlap_fraction calls with a small memoised cache.
+    """
+
     def __init__(self, win: Window) -> None:
+        """
+        :param win: Study window.
+        :type win: Window
+        """
         self._win = win
         self._maskw = None
         if isinstance(win, MaskWindow):
@@ -89,17 +147,23 @@ class _TranslationCache:
                 mtw = _MaskTransWeights(win)
                 _MTW_CACHE[win] = mtw
             self._maskw = mtw
-        # for non-mask windows, tiny cache for repeated deltas
         self._fallback: Dict[Tuple[float, float], float] = {}
 
     def weights_many(self, deltas: np.ndarray) -> np.ndarray:
-        """Vector of weights for vector of deltas (m,2)."""
+        """
+        Compute weights for many shifts.
+
+        :param deltas: Shifts (m, 2) in world units.
+        :type deltas: numpy.ndarray
+        :return: Weights (m,), with ``inf`` where overlap is zero.
+        :rtype: numpy.ndarray
+        """
         if self._maskw is not None:
             frac = self._maskw.frac_many(deltas)
             with np.errstate(divide="ignore"):
                 w = 1.0 / np.maximum(frac, 1e-15)
             return w
-        # fallback: cache few unique deltas
+        # Fallback: memoise on rounded deltas
         keys = np.round(deltas, 9)
         out = np.empty(deltas.shape[0], float)
         for k in range(deltas.shape[0]):
@@ -112,8 +176,18 @@ class _TranslationCache:
             out[k] = val
         return out
 
+
 def _distance_to_boundary_at_points(img: Image, xy: np.ndarray) -> np.ndarray:
-    """Sample a distance image at arbitrary points by nearest cell."""
+    """
+    Sample a distance image at arbitrary points by nearest cell.
+
+    :param img: Distance-to-boundary image.
+    :type img: Image
+    :param xy: Query points (n, 2).
+    :type xy: numpy.ndarray
+    :return: Distances at each query point.
+    :rtype: numpy.ndarray
+    """
     x0, y0 = img.origin
     sx, sy = img.spacing
     ny, nx = img.values.shape
@@ -123,21 +197,26 @@ def _distance_to_boundary_at_points(img: Image, xy: np.ndarray) -> np.ndarray:
     iy = np.clip(iy, 0, ny - 1)
     return img.values[iy, ix]
 
+
 def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndarray:
     """
-    Ripley K estimator at radii r.
-    :param ppp: Point pattern of study.
-    :type ppp: PPP class
-    :param r: Radii to investigate.
-    :type r: np.ndarray
-    :param correction: Edge correction to implement. 'translation', 'border'.
+    Ripley's K-function estimator.
+
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r: Radii at which to estimate K(r); strictly increasing and positive.
+    :type r: numpy.ndarray
+    :param correction: Edge correction; ``"translation"`` or ``"border"``.
     :type correction: str
-    :return:
+    :return: Estimates of K(r) at each radius.
+    :rtype: numpy.ndarray
+    :raises ValueError: If ``correction`` is unrecognised.
     """
     r = _ensure_increasing_r(r)
     n = len(ppp)
     if n < 2:
         return np.zeros_like(r)
+
     win = ppp.window
     area = win.area()
     xy = ppp.xy
@@ -173,28 +252,45 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
         return K
 
     else:
-        raise ValueError("Unknown correction '%s'" % correction)
+        raise ValueError(f"Unknown correction '{correction}'")
+
 
 def Lest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndarray:
-    """Besag's L: L(r) = sqrt(K(r)/pi)"""
+    """
+    Besag's L-function, ``L(r) = sqrt(K(r) / pi)``.
+
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r: Radii at which to estimate L(r); strictly increasing and positive.
+    :type r: numpy.ndarray
+    :param correction: Edge correction; ``"translation"`` or ``"border"``.
+    :type correction: str
+    :return: Estimates of L(r) at each radius.
+    :rtype: numpy.ndarray
+    """
     K = Kest(ppp, r, correction=correction)
     return np.sqrt(K / np.pi)
 
-def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tuple[np.ndarray, np.ndarray]:
-    """Pair correlation via annular estimator.
 
-    :param ppp: Point pattern of study.
-    :type ppp: PPP class
-    :param r_edges: Bin edges (strictly increasing), e.g. np.linspace(0, rmax, nbins+1).
-    :type r_edges: np.linspace()
-    :param correction: Edge correction to implement. 'translation', 'border'.
+def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Pair correlation function via annular binning.
+
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r_edges: Bin edges (strictly increasing, positive), shape (B+1,).
+    :type r_edges: numpy.ndarray
+    :param correction: Edge correction; ``"translation"`` or ``"border"``.
     :type correction: str
+    :return: Tuple ``(r_mid, g)`` with bin midpoints and estimated pcf values.
+    :rtype: Tuple[numpy.ndarray, numpy.ndarray]
+    :raises ValueError: If bin edges are invalid or ``correction`` is unrecognised.
     """
     r_edges = np.asarray(r_edges, float)
     if r_edges.ndim != 1 or r_edges.size < 2 or np.any(np.diff(r_edges) <= 0) or np.any(r_edges <= 0):
-        raise ValueError("r_edges must be strictly increasing, positive")
+        raise ValueError("r_edges must be strictly increasing and positive.")
     n = len(ppp)
-    centres = 0.5 * (r_edges[:-1]+r_edges[1:])
+    centres = 0.5 * (r_edges[:-1] + r_edges[1:])
     if n < 2:
         return centres, np.zeros_like(centres)
 
@@ -233,22 +329,28 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tu
             else:
                 len_lo = np.zeros_like(len_hi)
             counts = int(np.sum(len_hi)) - int(np.sum(len_lo))
-            ann = np.pi * (hi*hi - lo*lo)
+            ann = np.pi * (hi * hi - lo * lo)
             g[b] = (area / (m * n)) * (counts / ann)
         return centres, g
+
     else:
         raise ValueError("correction must be 'translation' or 'border'")
 
-def Gest(ppp: PPP, r:np.ndarray, *, method: str = "border") -> np.ndarray:
-    """
-    Nearest-neighbour distribution function G(r).
 
-    :param ppp: Point pattern of study.
-    :type ppp: PPP class
-    :param r: Radii to investigate.
-    :type r: np.ndarray
-    :param method: 'border'; only points with dtb >= r. 'raw'; empirical CDF of NNDs (biased).
+def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border") -> np.ndarray:
+    """
+    Nearest-neighbour distribution ``G(r)``.
+
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r: Radii at which to evaluate; strictly increasing and positive.
+    :type r: numpy.ndarray
+    :param method: ``'border'`` (restrict to points with distance-to-boundary ≥ r)
+                   or ``'raw'`` (empirical CDF, biased).
     :type method: str
+    :return: Estimates of ``G(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
+    :rtype: numpy.ndarray
+    :raises ValueError: If ``method`` is unrecognised.
     """
     r = _ensure_increasing_r(r)
     n = len(ppp)
@@ -271,18 +373,26 @@ def Gest(ppp: PPP, r:np.ndarray, *, method: str = "border") -> np.ndarray:
     else:
         raise ValueError("method must be 'border' or 'raw'")
 
+
 def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = "border",
          rng: Optional[np.random.Generator] = None) -> np.ndarray:
     """
-    Empty-space function F(r) via Monte Carlo sampling.
+    Empty-space function ``F(r)`` via Monte Carlo sampling over the window.
 
-    :param ppp: Point pattern of study.
-    :type ppp: PPP class
-    :param r: Radii to investigate.
-    :type r: np.ndarray
-    :param nsamp: Number of points to sample.
-    :type nsamp: int
-    :param method: 'border'; only locations with dtb >= r. 'raw'; empirical CDF over all sample locations (biased).
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r: Radii at which to evaluate; strictly increasing and positive.
+    :type r: numpy.ndarray
+    :param nsamp: Number of random locations; default ``max(1000, 25 * max(1, n))``.
+    :type nsamp: Optional[int]
+    :param method: ``'border'`` (restrict to locations with distance-to-boundary ≥ r)
+                   or ``'raw'`` (empirical CDF at sampled locations, biased).
+    :type method: str
+    :param rng: Random generator or seed.
+    :type rng: Optional[numpy.random.Generator]
+    :return: Estimates of ``F(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
+    :rtype: numpy.ndarray
+    :raises ValueError: If ``method`` is unrecognised.
     """
     r = _ensure_increasing_r(r)
     win = ppp.window
@@ -322,7 +432,22 @@ def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = 
 def Jest(ppp: PPP, r: np.ndarray, *, method_G: str = "border", method_F: str = "border",
          nsamp_F: Optional[int] = None, rng: Optional[np.random.Generator] = None) -> np.ndarray:
     """
-    J(r) = (1 - G(r)) / (1 - F(r)); undefined where denominator is 0.
+    Function ``J(r) = (1 - G(r)) / (1 - F(r))``.
+
+    :param ppp: Point pattern.
+    :type ppp: PPP
+    :param r: Radii at which to evaluate; strictly increasing and positive.
+    :type r: numpy.ndarray
+    :param method_G: Method for ``G`` (``'border'`` or ``'raw'``).
+    :type method_G: str
+    :param method_F: Method for ``F`` (``'border'`` or ``'raw'``).
+    :type method_F: str
+    :param nsamp_F: Number of samples for ``F`` (if ``None``, uses ``Fest`` default).
+    :type nsamp_F: Optional[int]
+    :param rng: Random generator or seed (passed to ``Fest``).
+    :type rng: Optional[numpy.random.Generator]
+    :return: ``J(r)`` with ``nan`` where undefined (division by zero).
+    :rtype: numpy.ndarray
     """
     G = Gest(ppp, r, method=method_G)
     F = Fest(ppp, r, nsamp=nsamp_F, method=method_F, rng=rng)
