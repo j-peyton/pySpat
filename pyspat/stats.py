@@ -38,7 +38,6 @@ def _pairs_within(xy: np.ndarray, r_max: float) -> Tuple[np.ndarray, np.ndarray,
     :type r_max: float
     :return: Tuple (i, j, d) with indices and distances for each qualifying pair.
     :rtype: Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
-    :raises RuntimeError: If SciPy is not installed.
     """
     from scipy.spatial import cKDTree
     tree = cKDTree(xy)
@@ -56,6 +55,56 @@ def _pairs_within(xy: np.ndarray, r_max: float) -> Tuple[np.ndarray, np.ndarray,
     diff = xy[j] - xy[i]
     d = np.sqrt((diff * diff).sum(axis=1))
     return i, j, d
+
+
+def _plot_stat(x: np.ndarray, y: np.ndarray, y_label: str, csr: np.ndarray, show: bool) -> None:
+    """
+    Plot a statistic against radius with its CSR baseline.
+
+    :param x: Radii (or bin centres).
+    :type x: numpy.ndarray
+    :param y: Estimated statistic values.
+    :type y: numpy.ndarray
+    :param y_label: Y-axis label (e.g. "K(r)").
+    :type y_label: str
+    :param csr: CSR baseline values at x.
+    :type csr: numpy.ndarray
+    :param show: If True, display the figure; otherwise no-op.
+    :type show: bool
+    :raises RuntimeError: If matplotlib is not available and show is True.
+    """
+    if not show:
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except Exception as exc:
+        raise RuntimeError("Plotting requires matplotlib. Install it to use showplot=True.") from exc
+
+    title_map = {
+        "K(r)": "Ripley's K",
+        "L(r)": "Besag's L",
+        "g(r)": "Pair correlation g(r)",
+        "G(r)": "Nearest-neighbour G(r)",
+        "F(r)": "Empty-space F(r)",
+        "J(r)": "J-function",
+    }
+    title = title_map.get(y_label, f"{y_label} vs r")
+
+    fig = plt.figure()
+    ax = fig.add_subplot(111)
+
+    mask = np.isfinite(y)
+    if mask.any():
+        ax.plot(x[mask], y[mask], label="estimate")
+
+    ax.plot(x, csr, linestyle="--", color="black", label="CSR baseline")
+
+    ax.set_xlabel("r")
+    ax.set_ylabel(y_label)
+    ax.set_title(title)
+    ax.legend()
+    fig.tight_layout()
+    plt.show()
 
 
 class _MaskTransWeights:
@@ -122,7 +171,6 @@ class _MaskTransWeights:
         return w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11
 
 
-# Cache the FFT-based map per MaskWindow
 _MTW_CACHE: "weakref.WeakKeyDictionary[MaskWindow, _MaskTransWeights]" = weakref.WeakKeyDictionary()
 
 
@@ -198,7 +246,7 @@ def _distance_to_boundary_at_points(img: Image, xy: np.ndarray) -> np.ndarray:
     return img.values[iy, ix]
 
 
-def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndarray:
+def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation", showplot: bool = False) -> np.ndarray:
     """
     Ripley's K-function estimator.
 
@@ -208,6 +256,8 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
     :type r: numpy.ndarray
     :param correction: Edge correction; ``"translation"`` or ``"border"``.
     :type correction: str
+    :param showplot: If True, plot K(r) vs r with CSR baseline K_CSR = π r² (dashed, black).
+    :type showplot: bool
     :return: Estimates of K(r) at each radius.
     :rtype: numpy.ndarray
     :raises ValueError: If ``correction`` is unrecognised.
@@ -215,7 +265,9 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
     r = _ensure_increasing_r(r)
     n = len(ppp)
     if n < 2:
-        return np.zeros_like(r)
+        y = np.zeros_like(r)
+        _plot_stat(r, y, "K(r)", np.pi * r * r, showplot)
+        return y
 
     win = ppp.window
     area = win.area()
@@ -225,13 +277,15 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
     if correction == "translation":
         i, j, d = _pairs_within(xy, r_max)
         if d.size == 0:
-            return np.zeros_like(r)
+            y = np.zeros_like(r)
+            _plot_stat(r, y, "K(r)", np.pi * r * r, showplot)
+            return y
         cache = _TranslationCache(win)
         deltas = xy[j] - xy[i]
         w = 2.0 * cache.weights_many(deltas)
         hist, _ = np.histogram(d, bins=np.concatenate(([0.0], r)), weights=w)
         csum = np.cumsum(hist)
-        return (area / (n * (n - 1))) * csum
+        y = (area / (n * (n - 1))) * csum
 
     elif correction == "border":
         dtb_img = win.distance_to_boundary()
@@ -239,23 +293,24 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
 
         from scipy.spatial import cKDTree
         tree = cKDTree(xy)
-        K = np.empty_like(r)
+        y = np.empty_like(r)
         for k, rk in enumerate(r):
             anchors = np.where(db >= rk)[0]
             m = anchors.size
             if m == 0:
-                K[k] = np.nan
+                y[k] = np.nan
                 continue
             lens = tree.query_ball_point(xy[anchors], rk, return_length=True)
             total = int(np.sum(lens)) - m
-            K[k] = (area / (m * n)) * total
-        return K
-
+            y[k] = (area / (m * n)) * total
     else:
         raise ValueError(f"Unknown correction '{correction}'")
 
+    _plot_stat(r, y, "K(r)", np.pi * r * r, showplot)
+    return y
 
-def Lest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndarray:
+
+def Lest(ppp: PPP, r: np.ndarray, *, correction: str = "translation", showplot: bool = False) -> np.ndarray:
     """
     Besag's L-function, ``L(r) = sqrt(K(r) / pi)``.
 
@@ -265,14 +320,18 @@ def Lest(ppp: PPP, r: np.ndarray, *, correction: str = "translation") -> np.ndar
     :type r: numpy.ndarray
     :param correction: Edge correction; ``"translation"`` or ``"border"``.
     :type correction: str
+    :param showplot: If True, plot L(r) vs r with CSR baseline L_CSR = r (dashed, black).
+    :type showplot: bool
     :return: Estimates of L(r) at each radius.
     :rtype: numpy.ndarray
     """
-    K = Kest(ppp, r, correction=correction)
-    return np.sqrt(K / np.pi)
+    K = Kest(ppp, r, correction=correction, showplot=False)
+    y = np.sqrt(K / np.pi)
+    _plot_stat(r, y, "L(r)", r, showplot)
+    return y
 
 
-def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tuple[np.ndarray, np.ndarray]:
+def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation", showplot: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     """
     Pair correlation function via annular binning.
 
@@ -282,6 +341,8 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tu
     :type r_edges: numpy.ndarray
     :param correction: Edge correction; ``"translation"`` or ``"border"``.
     :type correction: str
+    :param showplot: If True, plot g(r) vs r with CSR baseline g_CSR = 1 (dashed, black).
+    :type showplot: bool
     :return: Tuple ``(r_mid, g)`` with bin midpoints and estimated pcf values.
     :rtype: Tuple[numpy.ndarray, numpy.ndarray]
     :raises ValueError: If bin edges are invalid or ``correction`` is unrecognised.
@@ -292,7 +353,9 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tu
     n = len(ppp)
     centres = 0.5 * (r_edges[:-1] + r_edges[1:])
     if n < 2:
-        return centres, np.zeros_like(centres)
+        y = np.zeros_like(centres)
+        _plot_stat(centres, y, "g(r)", np.ones_like(centres), showplot)
+        return centres, y
 
     win = ppp.window
     area = win.area()
@@ -302,26 +365,27 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tu
     if correction == "translation":
         i, j, d = _pairs_within(xy, r_max)
         if d.size == 0:
-            return centres, np.zeros_like(centres)
+            y = np.zeros_like(centres)
+            _plot_stat(centres, y, "g(r)", np.ones_like(centres), showplot)
+            return centres, y
         cache = _TranslationCache(win)
         deltas = xy[j] - xy[i]
         w = 2.0 * cache.weights_many(deltas)
         counts, _ = np.histogram(d, bins=r_edges, weights=w)
         ann = np.pi * (r_edges[1:] ** 2 - r_edges[:-1] ** 2)
-        g = (area / (n * (n - 1))) * (counts / ann)
-        return centres, g
+        y = (area / (n * (n - 1))) * (counts / ann)
 
     elif correction == "border":
         dtb_img = win.distance_to_boundary()
         db = _distance_to_boundary_at_points(dtb_img, xy)
         from scipy.spatial import cKDTree
         tree = cKDTree(xy)
-        g = np.empty_like(centres)
+        y = np.empty_like(centres)
         for b, (lo, hi) in enumerate(zip(r_edges[:-1], r_edges[1:])):
             anchors = np.where(db >= hi)[0]
             m = anchors.size
             if m == 0:
-                g[b] = np.nan
+                y[b] = np.nan
                 continue
             len_hi = tree.query_ball_point(xy[anchors], hi, return_length=True)
             if lo > 0.0:
@@ -330,14 +394,15 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation") -> Tu
                 len_lo = np.zeros_like(len_hi)
             counts = int(np.sum(len_hi)) - int(np.sum(len_lo))
             ann = np.pi * (hi * hi - lo * lo)
-            g[b] = (area / (m * n)) * (counts / ann)
-        return centres, g
-
+            y[b] = (area / (m * n)) * (counts / ann)
     else:
         raise ValueError("correction must be 'translation' or 'border'")
 
+    _plot_stat(centres, y, "g(r)", np.ones_like(centres), showplot)
+    return centres, y
 
-def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border") -> np.ndarray:
+
+def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border", showplot: bool = False) -> np.ndarray:
     """
     Nearest-neighbour distribution ``G(r)``.
 
@@ -348,6 +413,9 @@ def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border") -> np.ndarray:
     :param method: ``'border'`` (restrict to points with distance-to-boundary ≥ r)
                    or ``'raw'`` (empirical CDF, biased).
     :type method: str
+    :param showplot: If True, plot G(r) vs r with CSR baseline
+                     ``G_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), where ``λ = n / |W|``.
+    :type showplot: bool
     :return: Estimates of ``G(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
     :rtype: numpy.ndarray
     :raises ValueError: If ``method`` is unrecognised.
@@ -355,27 +423,34 @@ def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border") -> np.ndarray:
     r = _ensure_increasing_r(r)
     n = len(ppp)
     if n == 0:
-        return np.zeros_like(r)
+        y = np.zeros_like(r)
+        _plot_stat(r, y, "G(r)", np.zeros_like(r), showplot)
+        return y
+
     d1 = ppp.nndist(1)
     if method == "raw":
-        return np.searchsorted(np.sort(d1), r, side="right") / float(n)
+        y = np.searchsorted(np.sort(d1), r, side="right") / float(n)
     elif method == "border":
         dtb = _distance_to_boundary_at_points(ppp.window.distance_to_boundary(), ppp.xy)
-        G = np.empty_like(r)
+        y = np.empty_like(r)
         for k, rk in enumerate(r):
             ok = dtb >= rk
             m = np.count_nonzero(ok)
             if m == 0:
-                G[k] = np.nan
+                y[k] = np.nan
             else:
-                G[k] = np.count_nonzero(d1[ok] <= rk) / float(m)
-        return G
+                y[k] = np.count_nonzero(d1[ok] <= rk) / float(m)
     else:
         raise ValueError("method must be 'border' or 'raw'")
 
+    lam = (n / ppp.window.area()) if ppp.window.area() > 0 else 0.0
+    csr = 1.0 - np.exp(-lam * np.pi * r * r)
+    _plot_stat(r, y, "G(r)", csr, showplot)
+    return y
+
 
 def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = "border",
-         rng: Optional[np.random.Generator] = None) -> np.ndarray:
+         rng: Optional[np.random.Generator] = None, showplot: bool = False) -> np.ndarray:
     """
     Empty-space function ``F(r)`` via Monte Carlo sampling over the window.
 
@@ -390,6 +465,9 @@ def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = 
     :type method: str
     :param rng: Random generator or seed.
     :type rng: Optional[numpy.random.Generator]
+    :param showplot: If True, plot F(r) vs r with CSR baseline
+                     ``F_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), where ``λ = n / |W|``.
+    :type showplot: bool
     :return: Estimates of ``F(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
     :rtype: numpy.ndarray
     :raises ValueError: If ``method`` is unrecognised.
@@ -406,31 +484,38 @@ def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = 
     u = win.sample_uniform(nsamp, rng=rng)
 
     if n == 0:
-        return np.zeros_like(r)
+        y = np.zeros_like(r)
+        _plot_stat(r, y, "F(r)", np.zeros_like(r), showplot)
+        return y
 
     from scipy.spatial import cKDTree
     tree = cKDTree(xy)
     d_u, _ = tree.query(u, k=1)
 
     if method == "raw":
-        return np.searchsorted(np.sort(d_u), r, side="right") / float(nsamp)
+        y = np.searchsorted(np.sort(d_u), r, side="right") / float(nsamp)
     elif method == "border":
         dtb_u = _distance_to_boundary_at_points(win.distance_to_boundary(), u)
-        F = np.empty_like(r)
+        y = np.empty_like(r)
         for k, rk in enumerate(r):
             ok = dtb_u >= rk
             m = np.count_nonzero(ok)
             if m == 0:
-                F[k] = np.nan
+                y[k] = np.nan
             else:
-                F[k] = np.count_nonzero(d_u[ok] <= rk) / float(m)
-        return F
+                y[k] = np.count_nonzero(d_u[ok] <= rk) / float(m)
     else:
         raise ValueError("method must be 'border' or 'raw'")
 
+    lam = (n / win.area()) if win.area() > 0 else 0.0
+    csr = 1.0 - np.exp(-lam * np.pi * r * r)
+    _plot_stat(r, y, "F(r)", csr, showplot)
+    return y
+
 
 def Jest(ppp: PPP, r: np.ndarray, *, method_G: str = "border", method_F: str = "border",
-         nsamp_F: Optional[int] = None, rng: Optional[np.random.Generator] = None) -> np.ndarray:
+         nsamp_F: Optional[int] = None, rng: Optional[np.random.Generator] = None,
+         showplot: bool = False) -> np.ndarray:
     """
     Function ``J(r) = (1 - G(r)) / (1 - F(r))``.
 
@@ -446,11 +531,15 @@ def Jest(ppp: PPP, r: np.ndarray, *, method_G: str = "border", method_F: str = "
     :type nsamp_F: Optional[int]
     :param rng: Random generator or seed (passed to ``Fest``).
     :type rng: Optional[numpy.random.Generator]
+    :param showplot: If True, plot J(r) vs r with CSR baseline J_CSR = 1 (dashed, black).
+    :type showplot: bool
     :return: ``J(r)`` with ``nan`` where undefined (division by zero).
     :rtype: numpy.ndarray
     """
-    G = Gest(ppp, r, method=method_G)
-    F = Fest(ppp, r, nsamp=nsamp_F, method=method_F, rng=rng)
+    G = Gest(ppp, r, method=method_G, showplot=False)
+    F = Fest(ppp, r, nsamp=nsamp_F, method=method_F, rng=rng, showplot=False)
     with np.errstate(invalid="ignore", divide="ignore"):
-        J = (1.0 - G) / (1.0 - F)
-    return J
+        y = (1.0 - G) / (1.0 - F)
+
+    _plot_stat(r, y, "J(r)", np.ones_like(r), showplot)
+    return y
