@@ -40,6 +40,9 @@
   - `RectangleWindow` / `PolyWindow`: exact overlap per query (memoised).
 - **Border**: anchors (or sample locations) require distance-to-boundary ≥ r; distances are sampled from the window’s `distance_to_boundary()` image.
 
+**Optional Plots**
+- Boolean `showplot` argument for each summary statistic, `False` by default. Setting `True` gives a basic matplotlib figure of the function against radius, with the function-specific CSR baseline also plotted.
+
 ## Dependencies
 
 - **Required**: `numpy`, `scipy`

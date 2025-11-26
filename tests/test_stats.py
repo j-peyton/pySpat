@@ -62,18 +62,18 @@ def edges_grid():
 
 def test_rect_K_L_translation_match_CSR(rect_ppp, r_grid):
     r, mid = r_grid
-    K_hat = Kest(rect_ppp, r, correction="translation", showplot=True)
+    K_hat = Kest(rect_ppp, r, correction="translation")
     K_theory = np.pi * r**2
     rel = np.abs(K_hat[mid] / K_theory[mid] - 1.0)
     assert np.median(rel) < 0.07
     assert rel.max() < 0.15
-    L_hat = Lest(rect_ppp, r, correction="translation", showplot=True)
+    L_hat = Lest(rect_ppp, r, correction="translation")
     assert np.sqrt(((L_hat[mid] - r[mid]) ** 2).mean()) < 1.0
 
 
 def test_rect_pcf_translation_near_unity(rect_ppp, edges_grid):
     edges, centres, mid = edges_grid
-    rmid, g = pcf(rect_ppp, edges, correction="translation", showplot=True)
+    rmid, g = pcf(rect_ppp, edges, correction="translation")
     assert rmid.shape == centres.shape
     assert np.all(np.isfinite(g))
     assert np.median(np.abs(g[mid] - 1.0)) < 0.08
@@ -92,14 +92,13 @@ def test_rect_translation_vs_border_K_close_midrange(rect_ppp):
 def test_rect_G_F_J_border_match_CSR(rect_ppp):
     lam = 0.05
     r = np.linspace(0.5, 8.0, 60)
-    G = Gest(rect_ppp, r, method="border", showplot=True)
+    G = Gest(rect_ppp, r, method="border")
     F = Fest(
         rect_ppp,
         r,
         nsamp=1500,
         method="border",
         rng=np.random.default_rng(123),
-        showplot=True,
     )
     J = Jest(
         rect_ppp,
@@ -108,7 +107,6 @@ def test_rect_G_F_J_border_match_CSR(rect_ppp):
         method_F="border",
         nsamp_F=1500,
         rng=np.random.default_rng(123),
-        showplot=True,
     )
     theory = 1.0 - np.exp(-lam * np.pi * r**2)
     mask = np.isfinite(G) & np.isfinite(F)
@@ -299,3 +297,54 @@ def test_translation_K_almost_agrees_across_window_types_for_same_points():
         rel_RP = np.abs(KR - KP) / np.maximum(1e-9, np.pi * r**2)
         assert np.median(rel_MP) < 0.05 and rel_MP.max() < 0.12
         assert np.median(rel_RP) < 0.03 and rel_RP.max() < 0.10
+
+def test_plot_smoke_rect(rect_ppp):
+    # Single quick figure per stat.
+    import numpy as np
+    r = np.linspace(2.0, 30.0, 40)
+    edges = np.linspace(2.0, 30.0, 41)
+
+    # K, L
+    Kest(rect_ppp, r, correction="translation", showplot=True)
+    Lest(rect_ppp, r, correction="translation", showplot=True)
+
+    # g
+    rmid, g = pcf(rect_ppp, edges, correction="translation", showplot=True)
+    assert rmid.shape == g.shape
+
+    # G, F, J
+    G = Gest(rect_ppp, r, method="border", showplot=True)
+    F = Fest(rect_ppp, r, nsamp=1200, method="border",
+             rng=np.random.default_rng(123), showplot=True)
+    J = Jest(rect_ppp, r, method_G="border", method_F="border",
+             nsamp_F=1200, rng=np.random.default_rng(123), showplot=True)
+
+    assert np.all(np.isfinite(Kest(rect_ppp, r, showplot=False)) | np.isnan(G))
+    assert G.shape == F.shape == J.shape == r.shape
+
+
+def test_mask_translation_cache_reuse():
+    import numpy as np
+    from pyspat.core import MaskWindow, PPP
+    import pyspat.stats as S
+
+    L = 128
+    M = MaskWindow(np.ones((L, L), bool), spacing=(1.0, 1.0))
+    rng = np.random.default_rng(0)
+    xy = M.sample_uniform(1000, rng)
+    p = PPP(xy, M)
+
+    before = len(S._MTW_CACHE)
+    _ = S.Kest(p, np.linspace(2.0, 20.0, 10), showplot=False)  # builds cache
+    after1 = len(S._MTW_CACHE)
+    _ = S.Kest(p, np.linspace(2.0, 20.0, 10), showplot=False)  # reuses cache
+    after2 = len(S._MTW_CACHE)
+
+    assert after1 == before + 1
+    assert after2 == after1
+
+
+def test_distance_to_boundary_idempotent(rect_w):
+    img1 = rect_w.distance_to_boundary()
+    img2 = rect_w.distance_to_boundary()
+    assert np.array_equal(img1.values, img2.values)

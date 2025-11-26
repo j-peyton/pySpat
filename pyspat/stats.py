@@ -4,8 +4,10 @@ from typing import Tuple, Optional, Dict
 import weakref
 import numpy as np
 from scipy.signal import fftconvolve
+from scipy.spatial import cKDTree
 
-from .core import PPP, Window, MaskWindow, Image
+from .core import PPP, Window, MaskWindow, RectangleWindow, Image
+
 
 
 def _ensure_increasing_r(r: np.ndarray) -> np.ndarray:
@@ -39,7 +41,6 @@ def _pairs_within(xy: np.ndarray, r_max: float) -> Tuple[np.ndarray, np.ndarray,
     :return: Tuple (i, j, d) with indices and distances for each qualifying pair.
     :rtype: Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
     """
-    from scipy.spatial import cKDTree
     tree = cKDTree(xy)
     try:
         pairs = tree.query_pairs(r_max, output_type="ndarray")
@@ -80,15 +81,15 @@ def _plot_stat(x: np.ndarray, y: np.ndarray, y_label: str, csr: np.ndarray, show
     except Exception as exc:
         raise RuntimeError("Plotting requires matplotlib. Install it to use showplot=True.") from exc
 
-    title_map = {
-        "K(r)": "Ripley's K",
-        "L(r)": "Besag's L",
+    titles = {
+        "K(r)": "Ripley K",
+        "L(r)": "Besag L",
         "g(r)": "Pair correlation g(r)",
         "G(r)": "Nearest-neighbour G(r)",
         "F(r)": "Empty-space F(r)",
         "J(r)": "J-function",
     }
-    title = title_map.get(y_label, f"{y_label} vs r")
+    title = titles.get(y_label, f"{y_label} vs r")
 
     fig = plt.figure()
     ax = fig.add_subplot(111)
@@ -97,8 +98,7 @@ def _plot_stat(x: np.ndarray, y: np.ndarray, y_label: str, csr: np.ndarray, show
     if mask.any():
         ax.plot(x[mask], y[mask], label="estimate")
 
-    ax.plot(x, csr, linestyle="--", color="black", label="CSR baseline")
-
+    ax.plot(x, csr, linestyle="--", color="k", label="CSR")
     ax.set_xlabel("r")
     ax.set_ylabel(y_label)
     ax.set_title(title)
@@ -126,8 +126,8 @@ class _MaskTransWeights:
         self._frac = (corr / denom) if denom > 0.0 else np.zeros_like(corr, float)
         self._H, self._W = self._frac.shape
         self._ny, self._nx = m.shape
-        self._x0 = self._nx - 1  # zero-shift column index
-        self._y0 = self._ny - 1  # zero-shift row index
+        self._x0 = self._nx - 1
+        self._y0 = self._ny - 1
         self._sx, self._sy = win.spacing
 
     def _gather(self, ix: np.ndarray, iy: np.ndarray) -> np.ndarray:
@@ -172,14 +172,77 @@ class _MaskTransWeights:
 
 
 _MTW_CACHE: "weakref.WeakKeyDictionary[MaskWindow, _MaskTransWeights]" = weakref.WeakKeyDictionary()
+_RASTER_MTW_CACHE: "weakref.WeakKeyDictionary[Window, _MaskTransWeights]" = weakref.WeakKeyDictionary()
+_KD_CACHE: "weakref.WeakKeyDictionary[PPP, cKDTree]" = weakref.WeakKeyDictionary()
+_PAIR_CACHE: "weakref.WeakKeyDictionary[PPP, Dict[str, object]]" = weakref.WeakKeyDictionary()
+_DTB_CACHE: "weakref.WeakKeyDictionary[Window, Image]" = weakref.WeakKeyDictionary()
+
+
+def _get_kdtree(ppp: PPP) -> cKDTree:
+    """Cached cKDTree per PPP."""
+    t = _KD_CACHE.get(ppp)
+    if t is None:
+        t = cKDTree(ppp.xy)
+        _KD_CACHE[ppp] = t
+    return t
+
+
+def _get_pairs(ppp: PPP, r_max: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Cached unordered pairs (i, j, d) up to r_max for a PPP.
+    """
+    entry = _PAIR_CACHE.get(ppp)
+    if entry is not None:
+        cached_r = entry["r_max"]  # type: ignore[assignment]
+        i, j, d = entry["pairs"]   # type: ignore[assignment]
+        if float(cached_r) >= r_max:
+            keep = d <= r_max
+            return i[keep], j[keep], d[keep]
+    i, j, d = _pairs_within(ppp.xy, r_max)
+    _PAIR_CACHE[ppp] = {"r_max": float(r_max), "pairs": (i, j, d)}
+    return i, j, d
+
+
+def _get_dtb(win: Window) -> Image:
+    """Cached distance-to-boundary image per Window instance."""
+    img = _DTB_CACHE.get(win)
+    if img is None:
+        img = win.distance_to_boundary()
+        _DTB_CACHE[win] = img
+    return img
+
+
+def _rasterised_mtw_from_window(win: Window) -> _MaskTransWeights:
+    """
+    Build (and cache) an FFT-based translation-weight helper for an arbitrary Window
+    by rasterising membership on the DTB grid.
+    """
+    mtw = _RASTER_MTW_CACHE.get(win)
+    if mtw is not None:
+        return mtw
+    img = _get_dtb(win)
+    ny, nx = img.values.shape
+    x0, y0 = img.origin
+    sx, sy = img.spacing
+    cx = x0 + (np.arange(nx) + 0.5) * sx
+    cy = y0 + (np.arange(ny) + 0.5) * sy
+    X, Y = np.meshgrid(cx, cy)
+    pts = np.column_stack([X.ravel(), Y.ravel()])
+    mask = win.contains(pts).reshape(ny, nx)
+    mw = MaskWindow(mask, origin=img.origin, spacing=img.spacing)
+    mtw = _MaskTransWeights(mw)
+    _RASTER_MTW_CACHE[win] = mtw
+    return mtw
 
 
 class _TranslationCache:
     """
     Provide translation edge-correction weights w = 1 / overlap_fraction(shift).
 
-    Uses an FFT-accelerated path for MaskWindow. Other window types fall back to
-    exact overlap_fraction calls with a small memoised cache.
+    Fast paths:
+      - MaskWindow: FFT-based weights + bilinear interpolation.
+      - RectangleWindow: exact vectorised rectangle formula.
+      - Other windows (e.g. PolyWindow): rasterise to MaskWindow once, then FFT path.
     """
 
     def __init__(self, win: Window) -> None:
@@ -188,13 +251,22 @@ class _TranslationCache:
         :type win: Window
         """
         self._win = win
-        self._maskw = None
+        self._maskw: Optional[_MaskTransWeights] = None
+        self._rect_dims: Optional[Tuple[float, float, float]] = None  # (w, h, area)
+
         if isinstance(win, MaskWindow):
             mtw = _MTW_CACHE.get(win)
             if mtw is None:
                 mtw = _MaskTransWeights(win)
                 _MTW_CACHE[win] = mtw
             self._maskw = mtw
+        elif isinstance(win, RectangleWindow):
+            w = win.width()
+            h = win.height()
+            self._rect_dims = (float(w), float(h), float(w * h))
+        else:
+            self._maskw = _rasterised_mtw_from_window(win)
+
         self._fallback: Dict[Tuple[float, float], float] = {}
 
     def weights_many(self, deltas: np.ndarray) -> np.ndarray:
@@ -209,9 +281,18 @@ class _TranslationCache:
         if self._maskw is not None:
             frac = self._maskw.frac_many(deltas)
             with np.errstate(divide="ignore"):
-                w = 1.0 / np.maximum(frac, 1e-15)
-            return w
-        # Fallback: memoise on rounded deltas
+                return 1.0 / np.maximum(frac, 1e-15)
+
+        if self._rect_dims is not None:
+            w, h, area = self._rect_dims
+            dx = np.abs(deltas[:, 0])
+            dy = np.abs(deltas[:, 1])
+            ox = np.maximum(0.0, w - dx)
+            oy = np.maximum(0.0, h - dy)
+            frac = (ox * oy) / area
+            with np.errstate(divide="ignore"):
+                return 1.0 / np.maximum(frac, 1e-15)
+
         keys = np.round(deltas, 9)
         out = np.empty(deltas.shape[0], float)
         for k in range(deltas.shape[0]):
@@ -275,7 +356,7 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation", showplot: 
     r_max = float(r[-1])
 
     if correction == "translation":
-        i, j, d = _pairs_within(xy, r_max)
+        i, j, d = _get_pairs(ppp, r_max)
         if d.size == 0:
             y = np.zeros_like(r)
             _plot_stat(r, y, "K(r)", np.pi * r * r, showplot)
@@ -288,11 +369,9 @@ def Kest(ppp: PPP, r: np.ndarray, *, correction: str = "translation", showplot: 
         y = (area / (n * (n - 1))) * csum
 
     elif correction == "border":
-        dtb_img = win.distance_to_boundary()
+        dtb_img = _get_dtb(win)
         db = _distance_to_boundary_at_points(dtb_img, xy)
-
-        from scipy.spatial import cKDTree
-        tree = cKDTree(xy)
+        tree = _get_kdtree(ppp)
         y = np.empty_like(r)
         for k, rk in enumerate(r):
             anchors = np.where(db >= rk)[0]
@@ -363,7 +442,7 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation", showp
     r_max = float(r_edges[-1])
 
     if correction == "translation":
-        i, j, d = _pairs_within(xy, r_max)
+        i, j, d = _get_pairs(ppp, r_max)
         if d.size == 0:
             y = np.zeros_like(centres)
             _plot_stat(centres, y, "g(r)", np.ones_like(centres), showplot)
@@ -376,10 +455,9 @@ def pcf(ppp: PPP, r_edges: np.ndarray, *, correction: str = "translation", showp
         y = (area / (n * (n - 1))) * (counts / ann)
 
     elif correction == "border":
-        dtb_img = win.distance_to_boundary()
+        dtb_img = _get_dtb(win)
         db = _distance_to_boundary_at_points(dtb_img, xy)
-        from scipy.spatial import cKDTree
-        tree = cKDTree(xy)
+        tree = _get_kdtree(ppp)
         y = np.empty_like(centres)
         for b, (lo, hi) in enumerate(zip(r_edges[:-1], r_edges[1:])):
             anchors = np.where(db >= hi)[0]
@@ -414,7 +492,7 @@ def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border", showplot: bool = Fa
                    or ``'raw'`` (empirical CDF, biased).
     :type method: str
     :param showplot: If True, plot G(r) vs r with CSR baseline
-                     ``G_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), where ``λ = n / |W|``.
+                     ``G_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), with ``λ = n / |W|``.
     :type showplot: bool
     :return: Estimates of ``G(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
     :rtype: numpy.ndarray
@@ -427,11 +505,14 @@ def Gest(ppp: PPP, r: np.ndarray, *, method: str = "border", showplot: bool = Fa
         _plot_stat(r, y, "G(r)", np.zeros_like(r), showplot)
         return y
 
-    d1 = ppp.nndist(1)
+    tree = _get_kdtree(ppp)
+    d_all = tree.query(ppp.xy, k=2)[0]
+    d1 = d_all[:, 1]
+
     if method == "raw":
         y = np.searchsorted(np.sort(d1), r, side="right") / float(n)
     elif method == "border":
-        dtb = _distance_to_boundary_at_points(ppp.window.distance_to_boundary(), ppp.xy)
+        dtb = _distance_to_boundary_at_points(_get_dtb(ppp.window), ppp.xy)
         y = np.empty_like(r)
         for k, rk in enumerate(r):
             ok = dtb >= rk
@@ -466,7 +547,7 @@ def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = 
     :param rng: Random generator or seed.
     :type rng: Optional[numpy.random.Generator]
     :param showplot: If True, plot F(r) vs r with CSR baseline
-                     ``F_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), where ``λ = n / |W|``.
+                     ``F_CSR(r) = 1 - exp(-λ π r²)`` (dashed, black), with ``λ = n / |W|``.
     :type showplot: bool
     :return: Estimates of ``F(r)`` in ``[0, 1]`` (``nan`` where undefined for border).
     :rtype: numpy.ndarray
@@ -488,14 +569,13 @@ def Fest(ppp: PPP, r: np.ndarray, *, nsamp: Optional[int] = None, method: str = 
         _plot_stat(r, y, "F(r)", np.zeros_like(r), showplot)
         return y
 
-    from scipy.spatial import cKDTree
-    tree = cKDTree(xy)
+    tree = _get_kdtree(ppp)
     d_u, _ = tree.query(u, k=1)
 
     if method == "raw":
         y = np.searchsorted(np.sort(d_u), r, side="right") / float(nsamp)
     elif method == "border":
-        dtb_u = _distance_to_boundary_at_points(win.distance_to_boundary(), u)
+        dtb_u = _distance_to_boundary_at_points(_get_dtb(win), u)
         y = np.empty_like(r)
         for k, rk in enumerate(r):
             ok = dtb_u >= rk
