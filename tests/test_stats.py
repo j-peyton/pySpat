@@ -3,6 +3,7 @@ import pytest
 
 from pyspat.core import RectangleWindow, PolyWindow, MaskWindow, PPP
 from pyspat.stats import Kest, Lest, pcf, Gest, Fest, Jest
+from pyspat.simulate import rpoispp, rThomas, rSSI, rMaternI
 
 HAS_SHAPELY = True
 try:
@@ -28,9 +29,7 @@ def poly_w():
 
 
 def _csr_ppp(lmbda, W, rng):
-    n = rng.poisson(lmbda * W.area())
-    xy = W.sample_uniform(n, rng)
-    return PPP(xy, W)
+    return rpoispp(lmbda, W, rng)
 
 
 @pytest.fixture(scope="module")
@@ -348,3 +347,102 @@ def test_distance_to_boundary_idempotent(rect_w):
     img1 = rect_w.distance_to_boundary()
     img2 = rect_w.distance_to_boundary()
     assert np.array_equal(img1.values, img2.values)
+
+
+class TestClusteredPatternStats:
+    """Verify statistics correctly identify clustering."""
+
+    @pytest.fixture
+    def clustered_ppp(self, rect_w):
+        rng = np.random.default_rng(555)
+        return rThomas(0.0003, 5.0, 30.0, rect_w, rng)
+
+    def test_K_exceeds_csr_theory(self, clustered_ppp):
+        r = np.linspace(2.0, 25.0, 20)
+        K = Kest(clustered_ppp, r, correction="translation")
+        K_csr = np.pi * r ** 2
+        # Clustered patterns have K > CSR K at small/mid r
+        excess = K - K_csr
+        assert np.mean(excess[r < 15]) > 0
+
+    def test_L_exceeds_r(self, clustered_ppp):
+        r = np.linspace(2.0, 25.0, 20)
+        L = Lest(clustered_ppp, r, correction="translation")
+        # L(r) > r indicates clustering
+        assert np.mean(L[r < 15] - r[r < 15]) > 0
+
+    def test_pcf_exceeds_unity(self, clustered_ppp):
+        edges = np.linspace(2.0, 20.0, 25)
+        rmid, g = pcf(clustered_ppp, edges, correction="translation")
+        # g(r) > 1 at small r for clustered
+        small = rmid < 10
+        assert np.nanmean(g[small]) > 1.0
+
+    def test_G_rises_faster_than_csr(self, clustered_ppp):
+        r = np.linspace(0.5, 10.0, 30)
+        G = Gest(clustered_ppp, r, method="border")
+        lam = len(clustered_ppp) / clustered_ppp.window.area()
+        G_csr = 1 - np.exp(-lam * np.pi * r ** 2)
+        # Clustered: more close neighbors, G rises faster
+        finite = np.isfinite(G)
+        if finite.sum() > 5:
+            assert np.mean(G[finite] - G_csr[finite]) > 0
+
+
+class TestRegularPatternStats:
+    """Verify statistics correctly identify regularity/inhibition."""
+
+    @pytest.fixture
+    def regular_ppp(self, rect_w):
+        rng = np.random.default_rng(666)
+        return rSSI(400, 8.0, rect_w, rng)
+
+    def test_K_below_csr_at_small_r(self, regular_ppp):
+        r = np.linspace(2.0, 25.0, 20)
+        K = Kest(regular_ppp, r, correction="translation")
+        K_csr = np.pi * r ** 2
+        # Hardcore: K = 0 for r < hardcore distance
+        small = r < 8
+        assert np.all(K[small] < K_csr[small])
+
+    def test_L_below_r_at_small_r(self, regular_ppp):
+        r = np.linspace(2.0, 25.0, 20)
+        L = Lest(regular_ppp, r, correction="translation")
+        small = r < 8
+        assert np.all(L[small] < r[small])
+
+    def test_pcf_zero_below_hardcore(self, regular_ppp):
+        edges = np.linspace(1.0, 20.0, 30)
+        rmid, g = pcf(regular_ppp, edges, correction="translation")
+        # g(r) ~ 0 for r < hardcore
+        below_hc = rmid < 7.5
+        assert np.nanmean(g[below_hc]) < 0.1
+
+    def test_G_zero_below_hardcore(self, regular_ppp):
+        r = np.linspace(0.5, 15.0, 40)
+        G = Gest(regular_ppp, r, method="border")
+        # No neighbors within hardcore distance
+        below_hc = r < 7.5
+        finite = np.isfinite(G)
+        assert np.all(G[below_hc & finite] < 0.05)
+
+
+class TestMaternHardcoreStats:
+    """Test statistics on Matern I thinned patterns."""
+
+    @pytest.fixture
+    def matern_ppp(self, rect_w):
+        rng = np.random.default_rng(777)
+        return rMaternI(0.02, 6.0, rect_w, rng)
+
+    def test_nndist_respects_hardcore(self, matern_ppp):
+        if len(matern_ppp) > 1:
+            d1 = matern_ppp.nndist(1)
+            assert np.all(d1 > 6.0 - 1e-9)
+
+    def test_K_deficit_at_small_r(self, matern_ppp):
+        r = np.linspace(2.0, 20.0, 15)
+        K = Kest(matern_ppp, r, correction="translation")
+        K_csr = np.pi * r ** 2
+        small = r < 6
+        assert np.all(K[small] < K_csr[small] * 0.5)
